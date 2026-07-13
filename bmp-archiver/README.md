@@ -61,12 +61,69 @@ Both feeds are pre-configured, so this just works:
 
 ```sh
 PUID=$(id -u) PGID=$(id -g) BMP_HOST_DATA=./data \
-  docker compose up -d --build
+  docker compose up -d --build          # or: make up
 ```
 
 Files land in the **bind-mounted host folder** `./data` (override with
-`BMP_HOST_DATA=/abs/path`). Stop with `docker compose down` (a 30 s grace period
-lets the archiver flush and finalize open files).
+`BMP_HOST_DATA=/abs/path`). Stop with `docker compose down` / `make down` (a 30 s
+grace period lets the archiver flush and finalize open files).
+
+### Watching progress (it runs detached)
+
+`up -d` runs in the background, so follow the logs to see it working:
+
+```sh
+docker compose logs -f archiver     # or: make logs
+```
+
+You'll see, per source, a `subscribed`/`connecting` line, a `first message`
+line, and then a **heartbeat every 30 s** with a running message/byte count.
+While a feed is connected but silent, the heartbeat instead prints a *warning*
+telling you exactly what to check (topic, offset, partition assignment,
+reachability) — so "connected but nothing archived" is never a silent mystery.
+`make up-fg` runs in the foreground (logs inline, Ctrl-C to stop) if you'd
+rather not detach.
+
+Files only appear in `./data` once a node's first file **rolls or the archiver
+is stopped** — until then bytes accumulate in the open `*.part` file (see the
+buffering note below). For a quick end-to-end sanity check without waiting for a
+50 MB roll, set a tiny roll size: `BMP_ROLL_BYTES=65536 make up-fg`.
+
+### Verifying the RouteViews feed reaches you (manual check)
+
+RouteViews' Kafka is a public broadcast feed; whether you actually receive data
+depends on your network reaching the *advertised* brokers. Check it in one shot
+without running the whole archiver:
+
+```sh
+make probe                    # uses the configured broker/topic
+# or, more explicitly:
+docker compose run --rm --no-deps archiver python -m bmp_archiver.probe
+```
+
+The probe prints the cluster's brokers, the topic's partitions and their
+low/high watermarks (proving the feed is live and moving), then samples a few
+messages and reports each one's size, Kafka key, whether it carries an OpenBMP
+header, the parsed **router id** (the node it would be filed under), and the
+first BMP message type:
+
+```
+[probe] broker=bmp.bgpstream.caida.org:9092 topic=openbmp.bmp_raw framing=openbmp
+[probe] topic 'openbmp.bmp_raw': 1 partition(s)
+[probe]   p0: low=... high=... (N msgs)
+[probe] #1: 412B key=b'...' openbmp=True router=128.223.51.102 bmp=route-monitoring
+[probe] OK: received 5 message(s). The archiver with the same BMP_RV_* settings
+        will archive this feed.
+```
+
+Troubleshooting a green probe but empty archive, or a failing probe:
+
+| Symptom | Meaning / fix |
+|---------|---------------|
+| probe **metadata fails** / `kafka error` | can't reach the advertised brokers from your network (firewall/NAT). Re-run with `BMP_RV_DEBUG=broker,fetch make probe` for librdkafka detail. |
+| probe shows **watermarks moving** but archiver gets 0 | you were on a shared consumer group. The default group is now empty ⇒ ephemeral/unique, which fixes this; make sure you didn't set `BMP_RV_GROUP_ID`. |
+| probe **OK**, archiver heartbeat still 0 | check the archiver used the same env; `docker compose logs archiver` shows the effective `group=`, `offset=`, and assigned partitions. |
+| want to replay history too | `BMP_RV_OFFSET_RESET=earliest` (archiver) / `--from-beginning` (probe). |
 
 ### RouteViews live BMP access (confirmed)
 
@@ -117,7 +174,9 @@ Edit `config/config.yaml` or use env overrides (env wins):
 | `BMP_RIS_ENABLED` / `BMP_RIS_URL` / `BMP_RIS_HOSTS` | RIS-Live source | on / public ws / all RRCs |
 | `BMP_RV_ENABLED` / `BMP_RV_BROKERS` / `BMP_RV_TOPICS` | RouteViews source | on / `bmp.bgpstream.caida.org:9092` / `openbmp.bmp_raw` |
 | `BMP_RV_FRAMING` / `BMP_RV_NODE_FROM` | `auto\|raw_bmp\|openbmp` / `key\|topic_map\|openbmp\|fixed` | `openbmp` / `openbmp` |
-| `BMP_RV_OFFSET_RESET` / `BMP_RV_GROUP_ID` | Kafka offset / consumer group | `latest` / `bmp-archiver` |
+| `BMP_RV_OFFSET_RESET` | Kafka offset when the group has none | `latest` |
+| `BMP_RV_GROUP_ID` | consumer group; **empty ⇒ ephemeral unique group** (recommended for the public feed) | *(empty)* |
+| `BMP_RV_DEBUG` | librdkafka debug contexts, e.g. `broker,fetch` (diagnose "no data") | *(off)* |
 
 ## Reading the archives with BGPKit
 
@@ -129,6 +188,26 @@ Edit `config/config.yaml` or use env overrides (env wins):
 
 Note RIS-Live is JSON, not BMP (despite the task wording); the `bmp.` filename
 prefix is kept for a uniform naming scheme.
+
+## Does the `*.part` file violate the "don't write to disk too often" rule? (No.)
+
+A `*.part` is **not** a scratch file that gets rewritten per message. It is the
+*same, final file being built in place* — opened **once** when a node's file
+starts, appended to only in batches, then atomically `rename()`d to its final
+name when it rolls (at `roll_bytes`) or on shutdown. The `.part` suffix only
+means "not yet finalized" so downstream tools ignore half-written files.
+
+Writes stay infrequent because of a two-stage buffer (req 2):
+
+1. each record is fed to a **streaming compressor**; its compressed output
+   accumulates in an in-memory buffer;
+2. that buffer is `write()`n to the file only when it reaches `flush_bytes`
+   (1 MiB) — or, for a quiet node, at most once every `flush_interval` (5 s).
+
+So even at thousands of BMP messages/sec there is roughly **one `write()` per
+1 MiB of compressed data**, plus one `rename()` per ~50 MB file — never a syscall
+per message. (`os.fsync` is called only once, at finalize.) You can watch a
+`*.part` grow with `ls -l data/*.part` — that's expected and correct.
 
 ## Operational notes (24/7)
 
@@ -149,6 +228,7 @@ bmp_archiver/         library package
   openbmp.py          OpenBMP/BMP framing helpers
   config.py           YAML + env config
   orchestrator.py     24/7 supervisor (backoff, flush, signals)
+  probe.py            one-shot feed reachability check (make probe)
   main.py             entrypoint
 docker-entrypoint.sh  bind-mount perm fix: chown /data + gosu drop to PUID:PGID
   sources/            ris_live.py, routeviews.py

@@ -41,6 +41,7 @@ class RisLiveSource(Source):
         client_id: str = "bmp-archiver",
         read_timeout: float = 1.0,
         idle_timeout: float = 120.0,
+        heartbeat_interval: float = 30.0,
     ):
         self.url = url
         # empty -> subscribe to all collectors
@@ -48,6 +49,7 @@ class RisLiveSource(Source):
         self.client_id = client_id
         self.read_timeout = read_timeout
         self.idle_timeout = idle_timeout
+        self.heartbeat_interval = heartbeat_interval
 
     def _subscriptions(self) -> list[str]:
         if self.hosts:
@@ -72,8 +74,19 @@ class RisLiveSource(Source):
             for sub in self._subscriptions():
                 ws.send(sub)
             ws.settimeout(self.read_timeout)
-            last_msg = time.monotonic()
+            started = last_msg = last_beat = time.monotonic()
+            msgs = 0
             while not stop.is_set():
+                now = time.monotonic()
+                if now - last_beat >= self.heartbeat_interval:
+                    if msgs == 0:
+                        log.warning("[%s] connected %.0fs but 0 ris_messages yet "
+                                    "(subscribed hosts=%s)", self.name,
+                                    now - started, self.hosts or "all")
+                    else:
+                        log.info("[%s] heartbeat: %d ris_messages in %.0fs",
+                                 self.name, msgs, now - started)
+                    last_beat = now
                 try:
                     frame = ws.recv()
                 except websocket.WebSocketTimeoutException:
@@ -84,14 +97,18 @@ class RisLiveSource(Source):
                 if frame is None or frame == "":
                     continue
                 last_msg = time.monotonic()
-                self._handle_frame(frame, registry)
+                if self._handle_frame(frame, registry):
+                    if msgs == 0:
+                        log.info("[%s] first ris_message received", self.name)
+                    msgs += 1
         finally:
             try:
                 ws.close()
             except Exception:  # noqa: BLE001
                 pass
 
-    def _handle_frame(self, frame, registry: WriterRegistry) -> None:
+    def _handle_frame(self, frame, registry: WriterRegistry) -> bool:
+        """Store one frame if it is a data message. Returns True if stored."""
         if isinstance(frame, bytes):
             text = frame.decode("utf-8", "replace")
             raw = frame
@@ -102,9 +119,10 @@ class RisLiveSource(Source):
             obj = json.loads(text)
         except ValueError:
             log.debug("dropping non-JSON frame")
-            return
+            return False
         if obj.get("type") != "ris_message":
-            return  # ris_error / pong / rrc_list etc. are control, not data
+            return False  # ris_error / pong / rrc_list etc. are control, not data
         host = (obj.get("data") or {}).get("host") or "unknown"
         w = registry.writer_for(self.org, host)
         w.write_record(raw + b"\n")  # NDJSON: one full frame per line
+        return True

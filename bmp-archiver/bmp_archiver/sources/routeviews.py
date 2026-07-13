@@ -1,28 +1,43 @@
-"""RouteViews source: raw BMP over an OpenBMP/Kafka feed.
+"""RouteViews source: raw BMP over the CAIDA/RouteViews OpenBMP/Kafka feed.
 
-RouteViews forwards live BMP via an OpenBMP collector onto Kafka.  We consume the
-topic(s) with librdkafka (confluent-kafka -- battle-tested, C-backed, well suited
-to a 24/7 pipeline) and store the **raw BMP** message bytes so BGPKit can parse
-them.
+RouteViews forwards live BMP via an OpenBMP collector onto a public, read-only
+Kafka cluster (``bmp.bgpstream.caida.org:9092``, topic ``openbmp.bmp_raw``).  We
+consume it with librdkafka (confluent-kafka -- C-backed, well suited to a 24/7
+pipeline) and store the **raw BMP** message bytes so BGPKit can parse them.
 
-Per-node routing (req 11) -- the collector/router identity is NOT present in an
-arbitrary BMP UPDATE (only in the session's Initiation message), so we route by,
-in priority order:
-  1. explicit topic->node map (config), else
-  2. the Kafka message key (RouteViews commonly keys by router), else
-  3. the OpenBMP header router name (best-effort), else
-  4. "unknown".
+Observability (why "connected but no data" is now diagnosable) -- librdkafka does
+most of its work on a background thread and, by default, reports connection
+problems (unreachable advertised listeners, auth, DNS) only to its own internal
+log which the app never sees.  We therefore:
+  * route librdkafka's log through our logger and install an ``error_cb``;
+  * log the partition assignment we actually receive (zero partitions -> the
+    reason we'd get no data);
+  * log the first message, then a periodic heartbeat that *warns* while the feed
+    is connected but silent.
+Use ``python -m bmp_archiver.probe`` for a one-shot manual check (see README).
 
-Framing (req 3/5) -- `framing: raw_bmp` stores the value as-is; `framing: openbmp`
-strips the OpenBMP wrapper first.  `framing: auto` (default) strips only when the
-``OBMP`` magic is present.  The exact RouteViews wire format is the one thing to
-confirm against the live feed; both paths are exercised by the mock producer.
+Consumer group -- for a public broadcast feed you almost never want a *shared*,
+stable group: multiple consumers in one group split the partitions (so a second
+instance can get none), and stale committed offsets can strand you off the live
+tail.  So an empty ``group_id`` (the default) means "ephemeral unique group,
+don't commit offsets" -- every start joins alone and tails from ``offset_reset``.
+Pass an explicit ``group_id`` only when you deliberately want resumable offsets.
+
+Per-node routing (req 11) -- one topic multiplexes every router, so we split by,
+in priority order: explicit topic->node map, else the router id parsed from the
+OpenBMP header (``node_from: openbmp``), else the Kafka message key, else fixed.
+
+Framing (req 3/5) -- ``raw_bmp`` stores the value as-is; ``openbmp`` strips the
+OpenBMP wrapper first; ``auto`` strips only when the ``OBMP`` magic is present.
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import socket
 import threading
+import time
 
 from .base import Source
 from .. import openbmp
@@ -39,13 +54,15 @@ class RouteViewsSource(Source):
         self,
         brokers: str,
         topics: list[str],
-        group_id: str = "bmp-archiver",
+        group_id: str = "",             # "" -> ephemeral unique group (no commit)
         framing: str = "auto",          # auto | raw_bmp | openbmp
         node_from: str = "key",         # key | topic_map | openbmp | fixed
         topic_node_map: dict | None = None,
         fixed_node: str = "unknown",
         offset_reset: str = "latest",
         poll_timeout: float = 1.0,
+        debug: str = "",                # librdkafka debug contexts, e.g. "broker,fetch"
+        heartbeat_interval: float = 30.0,
         extra_conf: dict | None = None,
     ):
         if not topics:
@@ -59,6 +76,8 @@ class RouteViewsSource(Source):
         self.fixed_node = fixed_node
         self.offset_reset = offset_reset
         self.poll_timeout = poll_timeout
+        self.debug = debug
+        self.heartbeat_interval = heartbeat_interval
         self.extra_conf = extra_conf or {}
 
     # -- framing / routing --------------------------------------------------
@@ -99,26 +118,90 @@ class RouteViewsSource(Source):
 
     # -- consume ------------------------------------------------------------
 
+    def _effective_group(self) -> tuple[str, bool]:
+        """Return (group_id, commit_offsets).
+
+        Empty configured group -> an ephemeral per-process group so we always get
+        every partition from the live tail and don't touch committed offsets.
+        """
+        if self.group_id:
+            return self.group_id, True
+        return f"bmp-archiver-{socket.gethostname()}-{os.getpid()}", False
+
     def connect_and_consume(
         self, registry: WriterRegistry, stop: threading.Event
     ) -> None:
         from confluent_kafka import Consumer, KafkaError  # lazy import
 
+        group_id, do_commit = self._effective_group()
+
+        def _error_cb(err):
+            # Surfaces the failures that otherwise make librdkafka look "connected
+            # but silent": unreachable advertised brokers, auth, DNS, timeouts.
+            log.error("[%s] kafka: %s", self.name, err)
+
         conf = {
             "bootstrap.servers": self.brokers,
-            "group.id": self.group_id,
+            "group.id": group_id,
+            "client.id": f"bmp-archiver-{socket.gethostname()}",
             "auto.offset.reset": self.offset_reset,
-            # let us checkpoint only what we've actually flushed to disk
-            "enable.auto.commit": True,
+            "enable.auto.commit": do_commit,
             "enable.partition.eof": False,
+            "socket.keepalive.enable": True,
+            "error_cb": _error_cb,
+            **({"debug": self.debug} if self.debug else {}),
             **self.extra_conf,
         }
-        consumer = Consumer(conf)
-        consumer.subscribe(self.topics)
-        log.info("subscribed to %s on %s", self.topics, self.brokers)
+        # Passing logger= routes librdkafka's internal log through Python logging,
+        # so broker/metadata warnings appear in `docker compose logs`.
+        consumer = Consumer(conf, logger=log)
+
+        assigned: list = []
+
+        def _on_assign(_c, partitions):
+            assigned[:] = partitions
+            desc = ", ".join(f"{p.topic}[{p.partition}]" for p in partitions)
+            log.info("[%s] assigned %d partition(s): %s",
+                     self.name, len(partitions), desc or "(none)")
+            if not partitions:
+                log.warning("[%s] got 0 partitions -- another consumer may share "
+                            "group '%s'. Use an empty BMP_RV_GROUP_ID for a unique "
+                            "group.", self.name, group_id)
+
+        def _on_revoke(_c, partitions):
+            log.info("[%s] revoked %d partition(s)", self.name, len(partitions))
+
+        consumer.subscribe(self.topics, on_assign=_on_assign, on_revoke=_on_revoke)
+        log.info("[%s] subscribed to %s on %s (group=%s, offset=%s, commit=%s)",
+                 self.name, self.topics, self.brokers, group_id,
+                 self.offset_reset, do_commit)
+
+        started = time.monotonic()
+        last_beat = started
+        msgs = 0
+        raw_bytes = 0
+        first_logged = False
         try:
             while not stop.is_set():
                 msg = consumer.poll(self.poll_timeout)
+
+                now = time.monotonic()
+                if now - last_beat >= self.heartbeat_interval:
+                    elapsed = now - started
+                    if msgs == 0:
+                        log.warning(
+                            "[%s] connected %.0fs but 0 messages (assigned=%d "
+                            "partition(s)). Check topic %s, offset_reset=%s, and "
+                            "reachability of the advertised brokers "
+                            "(BMP_RV_DEBUG=broker,fetch for detail).",
+                            self.name, elapsed, len(assigned), self.topics,
+                            self.offset_reset)
+                    else:
+                        log.info("[%s] heartbeat: %d msgs / %d raw bytes in %.0fs "
+                                 "(%.1f msg/s)", self.name, msgs, raw_bytes,
+                                 elapsed, msgs / max(elapsed, 1e-9))
+                    last_beat = now
+
                 if msg is None:
                     continue
                 if msg.error():
@@ -129,12 +212,19 @@ class RouteViewsSource(Source):
                 value = msg.value()
                 if not value:
                     continue
+                if not first_logged:
+                    log.info("[%s] first message: %d bytes, key=%r, openbmp=%s",
+                             self.name, len(value), msg.key(),
+                             openbmp.has_openbmp_header(value))
+                    first_logged = True
                 bmp = self._to_raw_bmp(value)
                 if not bmp:
                     log.debug("empty BMP payload after framing; skipping")
                     continue
                 node = self._node_for(msg, value)
                 registry.writer_for(self.org, node).write_record(bmp)
+                msgs += 1
+                raw_bytes += len(bmp)
         finally:
             try:
                 consumer.close()

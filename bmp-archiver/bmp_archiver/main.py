@@ -39,6 +39,7 @@ def build_sources(cfg: Config):
                 topic_node_map=cfg.routeviews.topic_node_map,
                 fixed_node=cfg.routeviews.fixed_node,
                 offset_reset=cfg.routeviews.offset_reset,
+                debug=cfg.routeviews.debug,
             ))
     return sources
 

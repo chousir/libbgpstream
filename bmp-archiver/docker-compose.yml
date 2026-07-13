@@ -29,6 +29,8 @@ services:
       BMP_RV_FRAMING: "${BMP_RV_FRAMING:-openbmp}"
       BMP_RV_NODE_FROM: "${BMP_RV_NODE_FROM:-openbmp}"
       BMP_RV_OFFSET_RESET: "${BMP_RV_OFFSET_RESET:-latest}"
+      # set BMP_RV_DEBUG=broker,fetch to trace "connected but no data" issues
+      BMP_RV_DEBUG: "${BMP_RV_DEBUG:-}"
     volumes:
       # -v external host folder -> /data (task 2)
       - "${BMP_HOST_DATA:-./data}:/data"

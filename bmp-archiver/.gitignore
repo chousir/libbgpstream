@@ -1,4 +1,9 @@
+# This subproject's Makefile is hand-written, not an autotools artifact, so
+# re-include it: the repo-root .gitignore ignores "Makefile" for the C build.
+!Makefile
+
 out/
+data/
 __pycache__/
 *.pyc
 verify/bgpkit/target/

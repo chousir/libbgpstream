@@ -55,12 +55,13 @@ class RouteViewsConfig:
     enabled: bool = True
     brokers: str = ""                 # REQUIRED for real use; supply the broker
     topics: list = dataclasses.field(default_factory=list)
-    group_id: str = "bmp-archiver"
+    group_id: str = ""                # "" -> ephemeral unique group (live tail)
     framing: str = "auto"             # auto | raw_bmp | openbmp
     node_from: str = "key"            # key | topic_map | openbmp | fixed
     topic_node_map: dict = dataclasses.field(default_factory=dict)
     fixed_node: str = "unknown"
     offset_reset: str = "latest"
+    debug: str = ""                   # librdkafka debug contexts, e.g. "broker,fetch"
 
 
 @dataclasses.dataclass
@@ -128,6 +129,8 @@ class Config:
             self.routeviews.offset_reset = e("BMP_RV_OFFSET_RESET")
         if e("BMP_RV_GROUP_ID"):
             self.routeviews.group_id = e("BMP_RV_GROUP_ID")
+        if e("BMP_RV_DEBUG"):
+            self.routeviews.debug = e("BMP_RV_DEBUG")
 
     def writer_kwargs(self) -> dict:
         o = self.output
