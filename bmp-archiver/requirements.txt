@@ -1,0 +1,6 @@
+# archiver runtime deps
+websocket-client>=1.6      # RIS-Live client (blocking, supervise-friendly)
+confluent-kafka>=2.3       # RouteViews Kafka consumer (librdkafka, C-backed)
+PyYAML>=6.0                # config file
+# mock producer / server (bundled in the same image for testing)
+websockets>=12.0           # mock RIS-Live server

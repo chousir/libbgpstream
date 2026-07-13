@@ -1,0 +1,38 @@
+# bmp-archiver configuration.  Every value here can be overridden by an env var
+# (see bmp_archiver/config.py) so the same image serves prod and the test stack.
+
+output:
+  dir: /data
+  compression: bz2          # bz2 (higher ratio, more CPU) | gz (faster, req 6 note)
+  level: 9
+  roll_bytes: 52428800      # req 10: 50 MB of *uncompressed* content per file
+  flush_bytes: 1048576      # req 2: buffer 1 MiB of compressed output per disk write
+  flush_interval: 5.0       # ...or flush at least this often (bounds crash-loss)
+  max_seconds: null         # optional extra time-based roll (e.g. 3600 = hourly)
+  filename_template: "bmp.{org}.{node}.{date}.{time}.{ext}"
+
+sources:
+  ris_live:
+    enabled: true
+    url: "wss://ris-live.ripe.net/v1/ws/"
+    hosts: []               # empty = subscribe to all RRCs
+    client_id: bmp-archiver
+    idle_timeout: 120
+
+  routeviews:
+    enabled: true
+    # ---- CONFIRM against the real RouteViews feed before production ----
+    brokers: ""             # e.g. "stream.routeviews.org:9092" (supply via BMP_RV_BROKERS)
+    topics: []              # e.g. ["routeviews.bmp"]           (supply via BMP_RV_TOPICS)
+    group_id: bmp-archiver
+    framing: auto           # auto | raw_bmp | openbmp
+    node_from: key          # key | topic_map | openbmp | fixed
+    topic_node_map: {}      # e.g. {"routeviews.bknix": "route-views.bknix"}
+    fixed_node: unknown
+    offset_reset: latest
+
+supervisor:
+  backoff_initial: 1.0
+  backoff_max: 60.0
+  flush_tick: 1.0
+  stats_interval: 60.0

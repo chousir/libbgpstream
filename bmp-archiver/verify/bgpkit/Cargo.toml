@@ -1,0 +1,22 @@
+[package]
+name = "bgpkit-verify"
+version = "1.0.0"
+edition = "2021"
+
+# Authoritative requirement-5 check: read the archiver's output files back
+# through BGPKit and confirm every record parses.
+
+[dependencies]
+# parser = MRT/BMP parsing; rislive = RIS-Live message parsing.
+# default-features off drops the remote-fetch/TLS stack we don't need (local parse
+# only) -> faster build, smaller image, no openssl.
+bgpkit-parser = { version = "0.10", default-features = false, features = ["parser", "rislive"] }
+bytes = "1"
+bzip2 = "0.4"
+flate2 = "1"
+serde_json = "1"
+anyhow = "1"
+
+[[bin]]
+name = "bgpkit-verify"
+path = "src/main.rs"

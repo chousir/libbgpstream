@@ -1,0 +1,87 @@
+# Fully offline test topology (req 8): nothing here touches the public internet.
+#
+#   redpanda  ── Kafka-compatible broker
+#   mock-ris  ── fake RIS-Live WebSocket server (synthetic ris_message frames)
+#   mock-prod ── produces synthetic BMP messages to redpanda, keyed by node
+#   archiver  ── the real archiver, pointed at the two mocks, small roll size
+#
+# Verifiers (structural, bgpkit) are run on demand by scripts/integration_test.sh.
+# Output lands in ./out on the host so it can be inspected after the run.
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --overprovisioned
+      - --node-id=0
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://redpanda:9092
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  mock-ris:
+    image: bmp-archiver:latest
+    entrypoint: ["python", "-m", "mock.ris_server"]
+    environment:
+      MOCK_RIS_HOSTS: "rrc00,rrc21,rrc23"
+      MOCK_RIS_RATE: "300"
+      MOCK_RIS_PORT: "9000"
+
+  mock-prod:
+    image: bmp-archiver:latest
+    entrypoint: ["python", "-m", "mock.kafka_producer"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      MOCK_KAFKA_BROKERS: "redpanda:9092"
+      MOCK_KAFKA_TOPIC: "routeviews.bmp"
+      MOCK_KAFKA_NODES: "route-views2,route-views.bknix,route-views3"
+      MOCK_KAFKA_FRAMING: "${MOCK_KAFKA_FRAMING:-raw_bmp}"  # openbmp -> test stripping
+      MOCK_KAFKA_RATE: "300"
+
+  archiver:
+    image: bmp-archiver:latest
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      BMP_OUTPUT_DIR: /data
+      BMP_COMPRESSION: "bz2"
+      BMP_ROLL_BYTES: "65536"           # small, so we roll many files quickly
+      # RIS-Live -> mock
+      BMP_RIS_ENABLED: "true"
+      BMP_RIS_URL: "ws://mock-ris:9000"
+      # RouteViews -> mock redpanda
+      BMP_RV_ENABLED: "true"
+      BMP_RV_BROKERS: "redpanda:9092"
+      BMP_RV_TOPICS: "routeviews.bmp"
+      BMP_RV_FRAMING: "auto"
+      BMP_RV_NODE_FROM: "key"
+      BMP_RV_OFFSET_RESET: "earliest"
+      BMP_RV_GROUP_ID: "bmp-archiver-test"
+    volumes:
+      - ./out:/data
+    stop_grace_period: 30s
+
+  structural-verify:
+    image: bmp-archiver:latest
+    entrypoint: ["python", "-m", "verify.structural"]
+    command: ["/data"]
+    volumes:
+      - ./out:/data
+    profiles: ["verify"]
+
+  bgpkit-verify:
+    build: ./verify/bgpkit
+    image: bmp-archiver-bgpkit-verify:latest
+    command: ["/data"]
+    volumes:
+      - ./out:/data
+    profiles: ["verify"]
