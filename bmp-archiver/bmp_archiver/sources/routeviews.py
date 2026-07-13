@@ -71,21 +71,29 @@ class RouteViewsSource(Source):
         # auto
         return openbmp.strip_openbmp(value) if openbmp.has_openbmp_header(value) else value
 
+    def _openbmp_node(self, value: bytes):
+        # router IP/hash from the OpenBMP header, then a hostname heuristic
+        return (openbmp.raw_bmp_router_id(value)
+                or openbmp.best_effort_router_name(value))
+
     def _node_for(self, msg, value: bytes) -> str:
         if self.node_from == "topic_map":
             return self.topic_node_map.get(msg.topic(), self.fixed_node)
         if self.node_from == "fixed":
             return self.fixed_node
         if self.node_from == "openbmp":
-            return openbmp.best_effort_router_name(value) or self.fixed_node
-        # default: key
+            # per-router split for the multiplexed openbmp.bmp_raw topic
+            key = msg.key()
+            return (self._openbmp_node(value)
+                    or (key.decode("utf-8", "replace") if key else None)
+                    or self.fixed_node)
+        # default: key (falls back to topic map, then OpenBMP header, then fixed)
         key = msg.key()
         if key:
             return key.decode("utf-8", "replace")
-        # fall back to topic map then openbmp then fixed
         return (
             self.topic_node_map.get(msg.topic())
-            or openbmp.best_effort_router_name(value)
+            or self._openbmp_node(value)
             or self.fixed_node
         )
 

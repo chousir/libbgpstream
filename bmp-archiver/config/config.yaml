@@ -21,15 +21,19 @@ sources:
 
   routeviews:
     enabled: true
-    # ---- CONFIRM against the real RouteViews feed before production ----
-    brokers: ""             # e.g. "stream.routeviews.org:9092" (supply via BMP_RV_BROKERS)
-    topics: []              # e.g. ["routeviews.bmp"]           (supply via BMP_RV_TOPICS)
+    # Public CAIDA/RouteViews live BMP stream -- a read-only Kafka cluster whose
+    # messages are raw BMP wrapped in an OpenBMP binary header.
+    #   docs: https://bgpstream.caida.org/v2-whats-new  (project "caida-bmp")
+    brokers: "bmp.bgpstream.caida.org:9092"
+    topics: ["openbmp.bmp_raw"]
     group_id: bmp-archiver
-    framing: auto           # auto | raw_bmp | openbmp
-    node_from: key          # key | topic_map | openbmp | fixed
-    topic_node_map: {}      # e.g. {"routeviews.bknix": "route-views.bknix"}
+    framing: openbmp        # strip the OpenBMP header -> raw BMP for BGPKit
+    # One topic multiplexes all routers, so split per-router using the router
+    # IP/hash carried in the OpenBMP header (see openbmp.raw_bmp_router_id).
+    node_from: openbmp      # openbmp | key | topic_map | fixed
+    topic_node_map: {}
     fixed_node: unknown
-    offset_reset: latest
+    offset_reset: latest    # live tail; use "earliest" to also pull the backlog
 
 supervisor:
   backoff_initial: 1.0

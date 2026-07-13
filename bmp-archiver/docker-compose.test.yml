@@ -53,6 +53,9 @@ services:
         condition: service_healthy
     environment:
       BMP_OUTPUT_DIR: /data
+      # exercise the bind-mount permission fix: files under ./out get chown'd here
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
       BMP_COMPRESSION: "bz2"
       BMP_ROLL_BYTES: "65536"           # small, so we roll many files quickly
       # RIS-Live -> mock
@@ -62,8 +65,8 @@ services:
       BMP_RV_ENABLED: "true"
       BMP_RV_BROKERS: "redpanda:9092"
       BMP_RV_TOPICS: "routeviews.bmp"
-      BMP_RV_FRAMING: "auto"
-      BMP_RV_NODE_FROM: "key"
+      BMP_RV_FRAMING: "${MOCK_KAFKA_FRAMING:-raw_bmp}"     # match the producer
+      BMP_RV_NODE_FROM: "${BMP_RV_NODE_FROM:-key}"
       BMP_RV_OFFSET_RESET: "earliest"
       BMP_RV_GROUP_ID: "bmp-archiver-test"
     volumes:

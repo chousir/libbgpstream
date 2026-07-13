@@ -79,26 +79,35 @@ def bmp_route_monitoring(update: bytes | None = None, **peer_kwargs) -> bytes:
     return common + payload
 
 
-def openbmp_wrap(bmp: bytes, router_name: str = "route-views2.routeviews.org",
-                 collector: str = "openbmp") -> bytes:
-    """Wrap a raw BMP message in a minimal OpenBMP binary header.
+def openbmp_wrap(bmp: bytes, router_ip: str = "10.0.0.1",
+                 collector_hash: bytes = b"\x11" * 16,
+                 router_hash: bytes | None = None) -> bytes:
+    """Wrap a raw BMP message in a canonical OpenBMP binary RAW_BMP header.
 
-    Layout is self-consistent with openbmp.strip_openbmp (which only relies on
-    the header-length field at offset 6) and embeds a printable router name so
-    openbmp.best_effort_router_name can recover it.
+    Matches the fixed layout parsed by openbmp.raw_bmp_router_id (magic, versions,
+    header length @6, message length @8, flags @12, obj type @13, collector hash
+    @14, router hash @30, router IP @46), so both header-stripping and per-router
+    routing are exercised exactly as on the real openbmp.bmp_raw topic.
     """
-    magic = b"OBMP"
-    ver = bytes([1, 7])
-    flags_type = bytes([0, 12])                     # type 12 = raw BMP
-    coll = collector.encode()[:64].ljust(16, b"\x00")
-    rtr = router_name.encode()[:64]
-    tail = flags_type + coll + rtr + b"\x00"
-    header_len = 4 + 2 + 2 + 4 + len(tail)          # magic+ver+hdrlen+msglen+tail
+    import hashlib
+
+    if router_hash is None:
+        router_hash = hashlib.md5(router_ip.encode()).digest()
+    rip = ipaddress.ip_address(router_ip)
+    flags = 0
+    if rip.version == 6:
+        flags |= 0x80
+        router_ip_bytes = rip.packed
+    else:
+        router_ip_bytes = rip.packed + b"\x00" * 12
+    body = collector_hash[:16].ljust(16, b"\x00") + router_hash[:16].ljust(16, b"\x00") + router_ip_bytes
+    header_len = 4 + 2 + 2 + 4 + 1 + 1 + len(body)  # = 62
     header = (
-        magic + ver
+        b"OBMP" + bytes([1, 7])
         + struct.pack("!H", header_len)
         + struct.pack("!I", len(bmp))
-        + tail
+        + bytes([flags, 12])
+        + body
     )
     assert len(header) == header_len
     return header + bmp

@@ -1,11 +1,14 @@
-# Production topology: just the archiver, writing to a named volume.
+# Production topology: just the archiver, writing raw archives to a bind-mounted
+# host folder (task 2). Data lands in ./data on the host by default; override with
+# BMP_HOST_DATA=/abs/path.
 #
-# Supply the RouteViews feed details and (optionally) tune output via env, e.g.:
-#   BMP_RV_BROKERS=stream.routeviews.org:9092 \
-#   BMP_RV_TOPICS=routeviews.bmp \
-#   docker compose up -d --build
+# RouteViews defaults to the public CAIDA/RouteViews live BMP stream
+# (bmp.bgpstream.caida.org:9092, topic openbmp.bmp_raw). RIS-Live is on by default
+# and needs only outbound internet. Typical start:
 #
-# RIS-Live is enabled by default and needs only outbound internet access.
+#   PUID=$(id -u) PGID=$(id -g) BMP_HOST_DATA=./data docker compose up -d --build
+#
+# Set PUID/PGID to your host user so the bind-mounted files are owned by you.
 
 services:
   archiver:
@@ -14,17 +17,20 @@ services:
     restart: unless-stopped
     environment:
       BMP_OUTPUT_DIR: /data
+      # bind-mount ownership: files under ./data will be chown'd to this uid:gid
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
       BMP_COMPRESSION: "${BMP_COMPRESSION:-bz2}"
       BMP_RIS_ENABLED: "${BMP_RIS_ENABLED:-true}"
+      # RouteViews: public CAIDA/RouteViews live BMP stream (raw BMP + OpenBMP hdr)
       BMP_RV_ENABLED: "${BMP_RV_ENABLED:-true}"
-      BMP_RV_BROKERS: "${BMP_RV_BROKERS:-}"
-      BMP_RV_TOPICS: "${BMP_RV_TOPICS:-}"
-      BMP_RV_FRAMING: "${BMP_RV_FRAMING:-auto}"
-      BMP_RV_NODE_FROM: "${BMP_RV_NODE_FROM:-key}"
+      BMP_RV_BROKERS: "${BMP_RV_BROKERS:-bmp.bgpstream.caida.org:9092}"
+      BMP_RV_TOPICS: "${BMP_RV_TOPICS:-openbmp.bmp_raw}"
+      BMP_RV_FRAMING: "${BMP_RV_FRAMING:-openbmp}"
+      BMP_RV_NODE_FROM: "${BMP_RV_NODE_FROM:-openbmp}"
+      BMP_RV_OFFSET_RESET: "${BMP_RV_OFFSET_RESET:-latest}"
     volumes:
-      - archive-data:/data
+      # -v external host folder -> /data (task 2)
+      - "${BMP_HOST_DATA:-./data}:/data"
     # graceful shutdown: give the archiver time to flush + finalize open files
     stop_grace_period: 30s
-
-volumes:
-  archive-data:

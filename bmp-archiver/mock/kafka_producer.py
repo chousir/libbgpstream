@@ -30,7 +30,10 @@ def build_value(node: str, n: int) -> bytes:
         peer_as=64500 + (n % 10),
     )
     if FRAMING == "openbmp":
-        return openbmp_wrap(bmp, router_name=f"{node}.routeviews.org")
+        # give each node a distinct router IP in the OpenBMP header, mirroring the
+        # real multiplexed openbmp.bmp_raw topic (node_from: openbmp routes by it)
+        idx = NODES.index(node) + 1
+        return openbmp_wrap(bmp, router_ip=f"10.0.0.{idx}")
     return bmp
 
 

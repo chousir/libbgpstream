@@ -33,7 +33,7 @@ untouched (req 9 is moot once raw capture is chosen).
 | 7 | Docker container | `Dockerfile`, `docker-compose.yml` |
 | 8 | Test in Docker, no local pollution | `docker-compose.test.yml` + `scripts/integration_test.sh`: fully offline stack (Redpanda + mock feeds), nothing touches the internet |
 | 10 | ≤ 50 MB per file | roll on **uncompressed** content at `roll_bytes` (default 50 MiB), on record boundaries so no record is split |
-| 11 | Split by node | one writer per node; RIS node = `data.host` (rrc…), RouteViews node = Kafka key / OpenBMP router / config |
+| 11 | Split by node | one writer per node; RIS node = `data.host` (rrc…), RouteViews node = router IP/hash from the OpenBMP header (or Kafka key / config) |
 | 12 | `bmp.{org}-{node}-{date}-{time}.{ext}` | `naming.py`; default follows the dotted style of your examples: `bmp.{org}.{node}.{date}.{time}.{ext}` — a template, so switch to dashes in one line |
 
 ## Quick start
@@ -50,38 +50,58 @@ files), then validates every produced file. Example output:
 
 ```
 bmp.ripe.rrc21.20260713.0705.2.bz2            ris-live records=216
-bmp.routeviews.route-views2.20260713.0705.1.bz2  bmp   records=668
+bmp.routeviews.128.223.51.102.20260713.0705.1.bz2  bmp   records=668
 ...
 36/36 files parsed by BGPKit
 ```
 
 ## Running for real
 
+Both feeds are pre-configured, so this just works:
+
 ```sh
-BMP_RV_BROKERS=<routeviews-kafka:9092> \
-BMP_RV_TOPICS=<routeviews-bmp-topic> \
-docker compose up -d --build
+PUID=$(id -u) PGID=$(id -g) BMP_HOST_DATA=./data \
+  docker compose up -d --build
 ```
 
-RIS-Live is enabled by default and needs only outbound internet. Files land in
-the `archive-data` Docker volume (`/data`). Stop with `docker compose down`
-(a 30 s grace period lets the archiver flush and finalize open files).
+Files land in the **bind-mounted host folder** `./data` (override with
+`BMP_HOST_DATA=/abs/path`). Stop with `docker compose down` (a 30 s grace period
+lets the archiver flush and finalize open files).
 
-### ⚠️ The one thing to confirm against the real RouteViews feed
+### RouteViews live BMP access (confirmed)
 
-The public RouteViews **broker/topic** and its exact **wire framing** are
-deployment details this project cannot hard-code. Supply `BMP_RV_BROKERS` /
-`BMP_RV_TOPICS`, and pick the framing:
+RouteViews' live BMP is published on a public, read-only Kafka cluster operated
+with CAIDA (BGPStream project shorthand `caida-bmp`):
 
-* `BMP_RV_FRAMING=auto` (default) — store raw BMP as-is, or strip an OpenBMP
-  header if the `OBMP` magic is present.
-* `raw_bmp` — value is already raw BMP.
-* `openbmp` — always strip the OpenBMP wrapper.
+| Setting | Value |
+|---------|-------|
+| broker (`BMP_RV_BROKERS`) | `bmp.bgpstream.caida.org:9092` |
+| topic (`BMP_RV_TOPICS`) | `openbmp.bmp_raw` |
+| wire format | raw BMP wrapped in an **OpenBMP binary header** → `BMP_RV_FRAMING=openbmp` |
+| per-node split | one topic multiplexes all routers → `BMP_RV_NODE_FROM=openbmp` splits by the router IP/hash in the OpenBMP header |
+| offset | `latest` (live tail); use `earliest` to also pull the backlog |
 
-Both `raw_bmp` and `openbmp` paths are tested end-to-end (`make test-bgpkit
---framing openbmp`). Node routing defaults to the Kafka message **key**
-(`BMP_RV_NODE_FROM=key`); use `topic_map` (with `topic_node_map`) if RouteViews
-uses one topic per collector.
+These are the defaults in `config.yaml` / `docker-compose.yml`, confirmed against
+CAIDA's [BGPStream V2](https://bgpstream.caida.org/v2-whats-new) docs. RIS-Live is
+enabled by default and needs only outbound internet.
+
+> Note on node labels: the `openbmp.bmp_raw` header carries the router **IP/hash**,
+> not its hostname (the friendly name lives in the separate `openbmp.parsed.*`
+> topics), so RouteViews files are named by router IP, e.g.
+> `bmp.routeviews.128.223.51.102.<date>.<time>.bz2`. The `raw_bmp` and `openbmp`
+> framing paths and per-router splitting are all tested end-to-end
+> (`make test` / `scripts/integration_test.sh --framing openbmp`).
+
+### Docker bind-mount permissions
+
+Writing to a `-v` host folder normally fails when the container user's uid
+differs from the host folder's owner. The image starts as root and its
+entrypoint (`docker-entrypoint.sh`) creates the data dir, `chown`s it to
+`PUID:PGID`, then drops to that user via `gosu`. Set `PUID`/`PGID` to your host
+user (`$(id -u)`/`$(id -g)`) and the archived files are owned by you on the host —
+no `chmod 777`, no root-owned output. (Alternatively run with `--user $(id -u)`
+to skip the chown and run as-is.) The integration test asserts this by starting
+from a non-world-writable dir and checking output ownership.
 
 ## Configuration
 
@@ -89,12 +109,14 @@ Edit `config/config.yaml` or use env overrides (env wins):
 
 | Env | Meaning | Default |
 |-----|---------|---------|
-| `BMP_OUTPUT_DIR` | output directory | `/data` |
+| `BMP_HOST_DATA` | host folder bind-mounted to `/data` (compose) | `./data` |
+| `PUID` / `PGID` | uid/gid that owns the bind-mounted output | `1000` / `1000` |
+| `BMP_OUTPUT_DIR` | output directory inside the container | `/data` |
 | `BMP_COMPRESSION` | `bz2` \| `gz` | `bz2` |
 | `BMP_ROLL_BYTES` | uncompressed bytes per file | `52428800` (50 MiB) |
 | `BMP_RIS_ENABLED` / `BMP_RIS_URL` / `BMP_RIS_HOSTS` | RIS-Live source | on / public ws / all RRCs |
-| `BMP_RV_ENABLED` / `BMP_RV_BROKERS` / `BMP_RV_TOPICS` | RouteViews source | on / — / — |
-| `BMP_RV_FRAMING` / `BMP_RV_NODE_FROM` | `auto\|raw_bmp\|openbmp` / `key\|topic_map\|openbmp\|fixed` | `auto` / `key` |
+| `BMP_RV_ENABLED` / `BMP_RV_BROKERS` / `BMP_RV_TOPICS` | RouteViews source | on / `bmp.bgpstream.caida.org:9092` / `openbmp.bmp_raw` |
+| `BMP_RV_FRAMING` / `BMP_RV_NODE_FROM` | `auto\|raw_bmp\|openbmp` / `key\|topic_map\|openbmp\|fixed` | `openbmp` / `openbmp` |
 | `BMP_RV_OFFSET_RESET` / `BMP_RV_GROUP_ID` | Kafka offset / consumer group | `latest` / `bmp-archiver` |
 
 ## Reading the archives with BGPKit
@@ -128,6 +150,7 @@ bmp_archiver/         library package
   config.py           YAML + env config
   orchestrator.py     24/7 supervisor (backoff, flush, signals)
   main.py             entrypoint
+docker-entrypoint.sh  bind-mount perm fix: chown /data + gosu drop to PUID:PGID
   sources/            ris_live.py, routeviews.py
 mock/                 synthetic feeds + valid BGP/BMP/RIS-Live generators
 verify/

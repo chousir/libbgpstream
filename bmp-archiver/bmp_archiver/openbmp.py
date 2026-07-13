@@ -64,6 +64,46 @@ def iter_bmp_messages(buf: bytes):
         pos += length
 
 
+def raw_bmp_router_id(value: bytes) -> str | None:
+    """Per-router label from an OpenBMP binary RAW_BMP header (topic openbmp.bmp_raw).
+
+    The public CAIDA/RouteViews stream multiplexes every router onto one topic, so
+    per-node splitting (req 11) needs a per-router key from the header.  The
+    OpenBMP binary header is fixed-size up to the router IP:
+
+        off 0  magic "OBMP"      off 12 flags
+        off 4  ver major/minor   off 13 obj type (12 = RAW_BMP)
+        off 6  header length u16  off 14 collector hash [16]
+        off 8  message length u32 off 30 router hash [16]
+                                  off 46 router IP [16]  (IPv4 in first 4)
+
+    We prefer the router IP (human-meaningful in filenames), else the router hash.
+    Returns None if the header is too short or the fields are zero, so the caller
+    can fall back to the Kafka key.  NOTE: validate against the live feed; the
+    (fixed) offsets follow the OpenBMP binary header used by OpenBMPd/Bimper.
+    """
+    if not has_openbmp_header(value):
+        return None
+    header_len = int.from_bytes(value[6:8], "big") if len(value) >= 8 else 0
+    if len(value) < 62 or header_len < 62:
+        # header too short for the router-IP field; try the router hash instead
+        if len(value) >= 46 and value[30:46] != b"\x00" * 16:
+            return value[30:46].hex()[:12]
+        return None
+    flags = value[12]
+    router_ip = value[46:62]
+    if flags & 0x80:  # IPv6 router address
+        import ipaddress
+        if router_ip != b"\x00" * 16:
+            return str(ipaddress.IPv6Address(router_ip))
+    else:  # IPv4 in the first 4 bytes
+        if router_ip[:4] != b"\x00" * 4:
+            return "%d.%d.%d.%d" % tuple(router_ip[:4])
+    if value[30:46] != b"\x00" * 16:  # fall back to router hash
+        return value[30:46].hex()[:12]
+    return None
+
+
 def best_effort_router_name(value: bytes) -> str | None:
     """Best-effort collector/router label from an OpenBMP header.
 
