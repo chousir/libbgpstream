@@ -22,12 +22,13 @@ services:
       PGID: "${PGID:-1000}"
       BMP_COMPRESSION: "${BMP_COMPRESSION:-bz2}"
       BMP_RIS_ENABLED: "${BMP_RIS_ENABLED:-true}"
-      # RouteViews: public CAIDA/RouteViews live BMP stream (raw BMP + OpenBMP hdr)
+      # RouteViews CURRENT live BMP stream (project routeviews-stream). Topics are
+      # a librdkafka regex (^) matching routeviews.<collector>.<peer-asn>.bmp_raw.
       BMP_RV_ENABLED: "${BMP_RV_ENABLED:-true}"
-      BMP_RV_BROKERS: "${BMP_RV_BROKERS:-bmp.bgpstream.caida.org:9092}"
-      BMP_RV_TOPICS: "${BMP_RV_TOPICS:-openbmp.bmp_raw}"
-      BMP_RV_FRAMING: "${BMP_RV_FRAMING:-openbmp}"
-      BMP_RV_NODE_FROM: "${BMP_RV_NODE_FROM:-openbmp}"
+      BMP_RV_BROKERS: "${BMP_RV_BROKERS:-stream.routeviews.org:9092}"
+      BMP_RV_TOPICS: '${BMP_RV_TOPICS:-^routeviews\..+\..+\.bmp_raw}'
+      BMP_RV_FRAMING: "${BMP_RV_FRAMING:-auto}"
+      BMP_RV_NODE_FROM: "${BMP_RV_NODE_FROM:-topic}"
       BMP_RV_OFFSET_RESET: "${BMP_RV_OFFSET_RESET:-latest}"
       # set BMP_RV_DEBUG=broker,fetch to trace "connected but no data" issues
       BMP_RV_DEBUG: "${BMP_RV_DEBUG:-}"

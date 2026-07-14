@@ -37,6 +37,7 @@ def build_sources(cfg: Config):
                 framing=cfg.routeviews.framing,
                 node_from=cfg.routeviews.node_from,
                 topic_node_map=cfg.routeviews.topic_node_map,
+                topic_node_regex=cfg.routeviews.topic_node_regex,
                 fixed_node=cfg.routeviews.fixed_node,
                 offset_reset=cfg.routeviews.offset_reset,
                 debug=cfg.routeviews.debug,

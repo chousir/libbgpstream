@@ -21,21 +21,25 @@ sources:
 
   routeviews:
     enabled: true
-    # Public CAIDA/RouteViews live BMP stream -- a read-only Kafka cluster whose
-    # messages are raw BMP wrapped in an OpenBMP binary header.
-    #   docs: https://bgpstream.caida.org/v2-whats-new  (project "caida-bmp")
-    brokers: "bmp.bgpstream.caida.org:9092"
-    topics: ["openbmp.bmp_raw"]
+    # RouteViews' CURRENT public live BMP stream (verified against the CAIDA
+    # broker: project "routeviews-stream", transport kafka). The old caida-bmp
+    # OpenBMP pilot (bmp.bgpstream.caida.org:9092 / openbmp.bmp_raw) is DEAD --
+    # its data ends in Oct 2016 and port 9092 there is unreachable.
+    brokers: "stream.routeviews.org:9092"
+    # Per-collector-per-peer topics; a leading ^ = librdkafka regex subscription.
+    # Matches ~1900 topics named routeviews.<collector>.<peer-asn>.bmp_raw.
+    topics: ['^routeviews\..+\..+\.bmp_raw']
     # Empty = ephemeral per-process consumer group: we join alone, get every
     # partition, and tail from offset_reset. This avoids the "connected but no
     # data" trap where a shared group splits partitions or stale committed
     # offsets strand us off the live tail. Set a name only for resumable offsets.
     group_id: ""
-    framing: openbmp        # strip the OpenBMP header -> raw BMP for BGPKit
-    # One topic multiplexes all routers, so split per-router using the router
-    # IP/hash carried in the OpenBMP header (see openbmp.raw_bmp_router_id).
-    node_from: openbmp      # openbmp | key | topic_map | fixed
+    framing: auto           # messages are OpenBMP-wrapped; auto-strip -> raw BMP
+    # Split per collector, taken from the topic name (the header carries only an
+    # opaque router hash, not a routable IP).
+    node_from: topic        # topic | key | topic_map | openbmp | fixed
     topic_node_map: {}
+    topic_node_regex: '^routeviews\.(?P<node>.+)\.[^.]+\.bmp_raw$'
     fixed_node: unknown
     offset_reset: latest    # live tail; use "earliest" to also pull the backlog
     debug: ""               # set e.g. "broker,fetch" to trace connection issues

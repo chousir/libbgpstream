@@ -57,8 +57,9 @@ class RouteViewsConfig:
     topics: list = dataclasses.field(default_factory=list)
     group_id: str = ""                # "" -> ephemeral unique group (live tail)
     framing: str = "auto"             # auto | raw_bmp | openbmp
-    node_from: str = "key"            # key | topic_map | openbmp | fixed
+    node_from: str = "topic"          # topic | key | topic_map | openbmp | fixed
     topic_node_map: dict = dataclasses.field(default_factory=dict)
+    topic_node_regex: str = r"^routeviews\.(?P<node>.+)\.[^.]+\.bmp_raw$"
     fixed_node: str = "unknown"
     offset_reset: str = "latest"
     debug: str = ""                   # librdkafka debug contexts, e.g. "broker,fetch"
@@ -125,6 +126,8 @@ class Config:
             self.routeviews.framing = e("BMP_RV_FRAMING")
         if e("BMP_RV_NODE_FROM"):
             self.routeviews.node_from = e("BMP_RV_NODE_FROM")
+        if e("BMP_RV_TOPIC_NODE_REGEX"):
+            self.routeviews.topic_node_regex = e("BMP_RV_TOPIC_NODE_REGEX")
         if e("BMP_RV_OFFSET_RESET"):
             self.routeviews.offset_reset = e("BMP_RV_OFFSET_RESET")
         if e("BMP_RV_GROUP_ID"):

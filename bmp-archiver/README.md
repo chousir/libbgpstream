@@ -33,7 +33,7 @@ untouched (req 9 is moot once raw capture is chosen).
 | 7 | Docker container | `Dockerfile`, `docker-compose.yml` |
 | 8 | Test in Docker, no local pollution | `docker-compose.test.yml` + `scripts/integration_test.sh`: fully offline stack (Redpanda + mock feeds), nothing touches the internet |
 | 10 | ≤ 50 MB per file | roll on **uncompressed** content at `roll_bytes` (default 50 MiB), on record boundaries so no record is split |
-| 11 | Split by node | one writer per node; RIS node = `data.host` (rrc…), RouteViews node = router IP/hash from the OpenBMP header (or Kafka key / config) |
+| 11 | Split by node | one writer per node; RIS node = `data.host` (rrc…), RouteViews node = **collector** parsed from the topic name `routeviews.<collector>.<peer-asn>.bmp_raw` |
 | 12 | `bmp.{org}-{node}-{date}-{time}.{ext}` | `naming.py`; default follows the dotted style of your examples: `bmp.{org}.{node}.{date}.{time}.{ext}` — a template, so switch to dashes in one line |
 
 ## Quick start
@@ -50,7 +50,7 @@ files), then validates every produced file. Example output:
 
 ```
 bmp.ripe.rrc21.20260713.0705.2.bz2            ris-live records=216
-bmp.routeviews.128.223.51.102.20260713.0705.1.bz2  bmp   records=668
+bmp.routeviews.route-views2.20260713.0705.1.bz2  bmp      records=668
 ...
 36/36 files parsed by BGPKit
 ```
@@ -101,18 +101,19 @@ make probe                    # uses the configured broker/topic
 docker compose run --rm --no-deps archiver python -m bmp_archiver.probe
 ```
 
-The probe prints the cluster's brokers, the topic's partitions and their
-low/high watermarks (proving the feed is live and moving), then samples a few
-messages and reports each one's size, Kafka key, whether it carries an OpenBMP
-header, the parsed **router id** (the node it would be filed under), and the
-first BMP message type:
+The probe resolves the topic regex, lists the brokers and the buffered backlog
+(proving the feed is live), then samples a few messages and reports each one's
+**topic**, size, Kafka key, whether it carries an OpenBMP header, the parsed
+router id, and the first BMP message type. Real output against the live feed:
 
 ```
-[probe] broker=bmp.bgpstream.caida.org:9092 topic=openbmp.bmp_raw framing=openbmp
-[probe] topic 'openbmp.bmp_raw': 1 partition(s)
-[probe]   p0: low=... high=... (N msgs)
-[probe] #1: 412B key=b'...' openbmp=True router=128.223.51.102 bmp=route-monitoring
-[probe] OK: received 5 message(s). The archiver with the same BMP_RV_* settings
+[probe] broker=stream.routeviews.org:9092 topic=^routeviews\..+\..+\.bmp_raw framing=auto
+[probe] brokers: 80@stream0.routeviews.org:9092, 81@stream1..., 82@stream2...
+[probe] regex '^routeviews\..+\..+\.bmp_raw' matches 1954 topic(s):
+[probe]     routeviews.wide.2497.bmp_raw
+[probe]     ...
+[probe] #1: topic=routeviews.wide.2497.bmp_raw 211B key=b'...' openbmp=True router=... bmp=route-monitoring
+[probe] OK: received 6 message(s). The archiver with the same BMP_RV_* settings
         will archive this feed.
 ```
 
@@ -120,34 +121,46 @@ Troubleshooting a green probe but empty archive, or a failing probe:
 
 | Symptom | Meaning / fix |
 |---------|---------------|
-| probe **metadata fails** / `kafka error` | can't reach the advertised brokers from your network (firewall/NAT). Re-run with `BMP_RV_DEBUG=broker,fetch make probe` for librdkafka detail. |
-| probe shows **watermarks moving** but archiver gets 0 | you were on a shared consumer group. The default group is now empty ⇒ ephemeral/unique, which fixes this; make sure you didn't set `BMP_RV_GROUP_ID`. |
-| probe **OK**, archiver heartbeat still 0 | check the archiver used the same env; `docker compose logs archiver` shows the effective `group=`, `offset=`, and assigned partitions. |
+| probe **metadata fails** / `kafka error` | can't reach the advertised brokers (`stream0/1/2.routeviews.org:9092`) from your network. Re-run with `BMP_RV_DEBUG=broker,fetch make probe` for librdkafka detail. |
+| regex matches **0 topics** | wrong broker/topic — confirm against the broker (see below). |
+| probe **OK**, archiver heartbeat still 0 | make sure the archiver used the same env; `docker compose logs archiver` shows the effective `group=`, `offset=`, and assigned partitions. |
 | want to replay history too | `BMP_RV_OFFSET_RESET=earliest` (archiver) / `--from-beginning` (probe). |
 
-### RouteViews live BMP access (confirmed)
+### RouteViews live BMP access (verified against the live broker)
 
-RouteViews' live BMP is published on a public, read-only Kafka cluster operated
-with CAIDA (BGPStream project shorthand `caida-bmp`):
+> **Heads-up — the old CAIDA `caida-bmp` / `bmp.bgpstream.caida.org:9092` feed is
+> dead.** That was a 2016 OpenBMP pilot; its broker data ends **Oct 2016** and TCP
+> 9092 there is unreachable. Earlier versions of this project pointed at it, which
+> is why "Kafka connected but nothing arrived." The settings below are the
+> **current** stream, confirmed by querying the CAIDA broker API and by capturing
+> from it (see "Requirement verification" below).
+
+RouteViews' current live BMP is its own Kafka cluster (BGPStream project
+`routeviews-stream`, discovered via the broker's `data` endpoint):
 
 | Setting | Value |
 |---------|-------|
-| broker (`BMP_RV_BROKERS`) | `bmp.bgpstream.caida.org:9092` |
-| topic (`BMP_RV_TOPICS`) | `openbmp.bmp_raw` |
-| wire format | raw BMP wrapped in an **OpenBMP binary header** → `BMP_RV_FRAMING=openbmp` |
-| per-node split | one topic multiplexes all routers → `BMP_RV_NODE_FROM=openbmp` splits by the router IP/hash in the OpenBMP header |
+| broker (`BMP_RV_BROKERS`) | `stream.routeviews.org:9092` (advertises `stream0/1/2.routeviews.org:9092`) |
+| topics (`BMP_RV_TOPICS`) | `^routeviews\..+\..+\.bmp_raw` — a **librdkafka regex** (leading `^`) matching ~1900 per-collector topics `routeviews.<collector>.<peer-asn>.bmp_raw` |
+| wire format | raw BMP wrapped in an **OpenBMP binary header** → `BMP_RV_FRAMING=auto` strips it |
+| per-node split | one topic per collector+peer → `BMP_RV_NODE_FROM=topic` files by **collector** (the topic name), e.g. `route-views2`, `bknix`, `amsix.ams` |
 | offset | `latest` (live tail); use `earliest` to also pull the backlog |
 
-These are the defaults in `config.yaml` / `docker-compose.yml`, confirmed against
-CAIDA's [BGPStream V2](https://bgpstream.caida.org/v2-whats-new) docs. RIS-Live is
-enabled by default and needs only outbound internet.
+These are the defaults in `config.yaml` / `docker-compose.yml`. You can
+re-confirm the endpoint yourself straight from the broker (no client needed):
 
-> Note on node labels: the `openbmp.bmp_raw` header carries the router **IP/hash**,
-> not its hostname (the friendly name lives in the separate `openbmp.parsed.*`
-> topics), so RouteViews files are named by router IP, e.g.
-> `bmp.routeviews.128.223.51.102.<date>.<time>.bz2`. The `raw_bmp` and `openbmp`
-> framing paths and per-router splitting are all tested end-to-end
-> (`make test` / `scripts/integration_test.sh --framing openbmp`).
+```sh
+# Ask the broker what the live routeviews-stream resource is (end time 0 = live):
+curl -s "https://broker.bgpstream.caida.org/v2/data?projects[]=routeviews-stream&intervals[]=$(date +%s),0"
+# -> {"url":"stream.routeviews.org","transport":"kafka","format":"bmp",
+#     "attr":{"kafka-topics":"^routeviews\\..+\\..+\\.bmp_raw"}}
+```
+
+> Node labels: the OpenBMP header on this feed carries only an opaque router
+> **hash** (not a routable IP), so we take the node from the **topic name**
+> instead — the collector (and router, where the topic includes one). Files are
+> therefore named `bmp.routeviews.<collector>.<date>.<time>.bz2`, e.g.
+> `bmp.routeviews.bknix.20260714.0117.bz2`. RIS-Live needs only outbound internet.
 
 ### Docker bind-mount permissions
 
@@ -172,8 +185,10 @@ Edit `config/config.yaml` or use env overrides (env wins):
 | `BMP_COMPRESSION` | `bz2` \| `gz` | `bz2` |
 | `BMP_ROLL_BYTES` | uncompressed bytes per file | `52428800` (50 MiB) |
 | `BMP_RIS_ENABLED` / `BMP_RIS_URL` / `BMP_RIS_HOSTS` | RIS-Live source | on / public ws / all RRCs |
-| `BMP_RV_ENABLED` / `BMP_RV_BROKERS` / `BMP_RV_TOPICS` | RouteViews source | on / `bmp.bgpstream.caida.org:9092` / `openbmp.bmp_raw` |
-| `BMP_RV_FRAMING` / `BMP_RV_NODE_FROM` | `auto\|raw_bmp\|openbmp` / `key\|topic_map\|openbmp\|fixed` | `openbmp` / `openbmp` |
+| `BMP_RV_ENABLED` / `BMP_RV_BROKERS` | RouteViews source | on / `stream.routeviews.org:9092` |
+| `BMP_RV_TOPICS` | topic list; leading `^` ⇒ librdkafka regex | `^routeviews\..+\..+\.bmp_raw` |
+| `BMP_RV_FRAMING` / `BMP_RV_NODE_FROM` | `auto\|raw_bmp\|openbmp` / `topic\|key\|topic_map\|openbmp\|fixed` | `auto` / `topic` |
+| `BMP_RV_TOPIC_NODE_REGEX` | node capture from topic (group `node`) | `^routeviews\.(?P<node>.+)\.[^.]+\.bmp_raw$` |
 | `BMP_RV_OFFSET_RESET` | Kafka offset when the group has none | `latest` |
 | `BMP_RV_GROUP_ID` | consumer group; **empty ⇒ ephemeral unique group** (recommended for the public feed) | *(empty)* |
 | `BMP_RV_DEBUG` | librdkafka debug contexts, e.g. `broker,fetch` (diagnose "no data") | *(off)* |
@@ -188,6 +203,67 @@ Edit `config/config.yaml` or use env overrides (env wins):
 
 Note RIS-Live is JSON, not BMP (despite the task wording); the `bmp.` filename
 prefix is kept for a uniform naming scheme.
+
+## Requirement verification (how to prove each one)
+
+Two levels: a fully offline check (no internet, deterministic) and a live check
+against the real feeds. Both were run for the settings shipped here.
+
+### A. Offline, deterministic — one command
+
+```sh
+make test-bgpkit
+```
+
+Brings up Redpanda + mock RouteViews (Kafka) + mock RIS-Live, runs the real
+archiver ~25 s, stops it gracefully, then verifies **every** produced file both
+structurally and with the authoritative Rust **BGPKit** parser. It asserts:
+no `.part` left after shutdown (flush/finalize), files owned by your host uid
+(bind-mount perms), per-node split, and `N/N files parsed by BGPKit`.
+
+### B. Live — against the real RouteViews + RIS-Live feeds
+
+```sh
+# 1. Confirm the RouteViews feed is reachable and moving (30 s, no capture):
+make probe                       # expects "OK: received N message(s)"
+
+# 2. Capture the real feeds briefly with a tiny roll size, then stop:
+rm -rf out && mkdir out
+docker run -d --name rvlive \
+  -e BMP_OUTPUT_DIR=/data -e BMP_ROLL_BYTES=131072 \
+  -e PUID=$(id -u) -e PGID=$(id -g) \
+  -v "$PWD/out:/data" bmp-archiver:latest         # RIS + RouteViews defaults
+sleep 35 && docker stop -t 20 rvlive && docker rm rvlive
+
+# 3. Prove BGPKit can read the REAL captures:
+docker build -t bmp-archiver-bgpkit-verify:latest ./verify/bgpkit
+docker run --rm -v "$PWD/out:/data" bmp-archiver-bgpkit-verify:latest /data
+```
+
+What this last run actually produced here (real `stream.routeviews.org` data):
+
+```
+[OK ] bmp.routeviews.bknix.20260714.0117.bz2       bmp   records=...
+[OK ] bmp.routeviews.amsix.ams.20260714.0117.bz2   bmp   records=...
+[OK ] bmp.routeviews.wide.20260714.0117.bz2        bmp   records=855
+314/314 files parsed by BGPKit
+```
+
+### Requirement-by-requirement
+
+| # | Requirement | How to see it |
+|---|-------------|---------------|
+| 1 | RouteViews + RIS-Live live | `make probe` (RV) + files under both `bmp.routeviews.*` and `bmp.ripe.*` |
+| 2 | Buffer, few disk writes | `strace -f -e trace=write` shows ~1 write per MiB, not per message; watch `ls -l out/*.part` grow between writes |
+| 3 | Raw data | `bmp-archiver:latest python -m bmp_archiver.probe` shows raw BMP; captured bytes are verbatim |
+| 4 | Compressed, higher ratio | files are `.bz2` (default); `BMP_COMPRESSION=gz` for the faster/looser option |
+| 5 | **BGPKit-readable** | step B.3 above → `314/314 files parsed by BGPKit`; also `make test-bgpkit` |
+| 6 | 24/7 stability | `docker compose logs -f` shows reconnect backoff + heartbeats; SIGTERM leaves no `.part` |
+| 7 | Docker | `docker compose up -d --build` |
+| 8 | Test in Docker, no local pollution | `make test` runs entirely in containers |
+| 10 | ≤ 50 MB/file | default `BMP_ROLL_BYTES=52428800`; rolls on record boundaries (see file sizes) |
+| 11 | Split by node | one file series per collector / RRC (`ls out/` shows `route-views2`, `bknix`, `rrc00`, …) |
+| 12 | `bmp.{org}.{node}.{date}.{time}.{ext}` | e.g. `bmp.routeviews.bknix.20260714.0117.bz2`, `bmp.ripe.rrc21.20260713.0705.bz2` |
 
 ## Does the `*.part` file violate the "don't write to disk too often" rule? (No.)
 

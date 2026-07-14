@@ -53,6 +53,24 @@ class FramingRoutingTest(unittest.TestCase):
         s = RouteViewsSource("b", ["t"], node_from="fixed", fixed_node="rv")
         self.assertEqual(s._node_for(_Msg(), b""), "rv")
 
+    def test_node_from_topic_collector(self):
+        # live RouteViews topic: routeviews.<collector>.<peer-asn>.bmp_raw
+        s = RouteViewsSource("b", ["^routeviews\\..+"], node_from="topic")
+        self.assertEqual(
+            s._node_for(_Msg(topic="routeviews.bknix.4651.bmp_raw"), b""),
+            "bknix")
+
+    def test_node_from_topic_collector_router(self):
+        # some collectors carry a router token: routeviews.<coll>.<router>.<asn>...
+        s = RouteViewsSource("b", ["^routeviews\\..+"], node_from="topic")
+        self.assertEqual(
+            s._node_for(_Msg(topic="routeviews.amsix.ams.1200.bmp_raw"), b""),
+            "amsix.ams")
+
+    def test_node_from_topic_unmatched_falls_back(self):
+        s = RouteViewsSource("b", ["t"], node_from="topic", fixed_node="rv")
+        self.assertEqual(s._node_for(_Msg(topic="something.else"), b""), "rv")
+
 
 class ProbeHelpersTest(unittest.TestCase):
     def test_first_bmp_type_route_monitoring(self):

@@ -64,6 +64,8 @@ def main(argv=None) -> int:
                     help="librdkafka debug contexts, e.g. broker,fetch")
     args = ap.parse_args(argv)
 
+    import re
+
     from confluent_kafka import Consumer, KafkaError, TopicPartition
 
     print(f"[probe] broker={args.brokers} topic={args.topic} "
@@ -83,41 +85,59 @@ def main(argv=None) -> int:
     }
     consumer = Consumer(conf)
 
-    # 1) metadata: does the topic exist, and how many partitions?
+    # 1) metadata: which topic(s) exist? A leading '^' means librdkafka regex
+    #    subscription -- resolve it against the full topic list here.
+    is_regex = args.topic.startswith("^")
     try:
-        md = consumer.list_topics(topic=args.topic, timeout=10)
+        md = consumer.list_topics(timeout=15)
     except Exception as exc:  # noqa: BLE001
         print(f"[probe] FAIL: could not fetch metadata: {exc}", file=sys.stderr)
         return 2
-    print(f"[probe] brokers: "
+    print("[probe] brokers: "
           + ", ".join(f"{b.id}@{b.host}:{b.port}" for b in md.brokers.values()))
-    tmd = md.topics.get(args.topic)
-    if tmd is None or tmd.error is not None:
-        print(f"[probe] FAIL: topic {args.topic!r} not available: "
-              f"{getattr(tmd, 'error', 'missing')}", file=sys.stderr)
-        return 2
-    parts = sorted(tmd.partitions)
-    print(f"[probe] topic {args.topic!r}: {len(parts)} partition(s)")
 
-    # 2) watermarks: is the feed live and moving?
+    if is_regex:
+        rx = re.compile(args.topic)
+        matched = sorted(t for t in md.topics
+                         if not t.startswith("__") and rx.search(t))
+        if not matched:
+            print(f"[probe] FAIL: regex {args.topic!r} matched 0 of "
+                  f"{len(md.topics)} topics.", file=sys.stderr)
+            return 2
+        print(f"[probe] regex {args.topic!r} matches {len(matched)} topic(s):")
+        for t in matched[:12]:
+            print(f"[probe]     {t}")
+        if len(matched) > 12:
+            print(f"[probe]     ... and {len(matched) - 12} more")
+    else:
+        tmd = md.topics.get(args.topic)
+        if tmd is None or tmd.error is not None:
+            print(f"[probe] FAIL: topic {args.topic!r} not available: "
+                  f"{getattr(tmd, 'error', 'missing')}", file=sys.stderr)
+            return 2
+        matched = [args.topic]
+        print(f"[probe] topic {args.topic!r}: "
+              f"{len(tmd.partitions)} partition(s)")
+
+    # 2) watermarks: is the feed live and moving? (sample up to 20 topics)
     backlog = 0
-    for p in parts:
-        try:
-            lo, hi = consumer.get_watermark_offsets(
-                TopicPartition(args.topic, p), timeout=10)
-            backlog += max(hi - lo, 0)
-            print(f"[probe]   p{p}: low={lo} high={hi} ({hi - lo} msgs)")
-        except Exception as exc:  # noqa: BLE001
-            print(f"[probe]   p{p}: watermark error: {exc}", file=sys.stderr)
-    if backlog == 0:
-        print("[probe] note: topic currently has 0 buffered messages "
-              "(may still be live -- sampling below).")
+    for t in matched[:20]:
+        for p in sorted(md.topics[t].partitions):
+            try:
+                lo, hi = consumer.get_watermark_offsets(
+                    TopicPartition(t, p), timeout=10)
+                backlog += max(hi - lo, 0)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[probe]   {t}[{p}]: watermark error: {exc}",
+                      file=sys.stderr)
+    print(f"[probe] buffered backlog across sampled topics: {backlog} msg(s)")
 
-    # 3) sample live messages
+    # 3) sample live messages (regex subscription passes straight through)
     consumer.subscribe([args.topic])
     print(f"[probe] sampling up to {args.count} message(s), "
           f"{args.timeout:.0f}s timeout...")
     seen = 0
+    topics_seen = set()
     deadline = time.monotonic() + args.timeout
     try:
         while seen < args.count and time.monotonic() < deadline:
@@ -137,11 +157,15 @@ def main(argv=None) -> int:
             router = (openbmp.raw_bmp_router_id(value)
                       or openbmp.best_effort_router_name(value) or "?")
             seen += 1
-            print(f"[probe] #{seen}: {len(value)}B key={msg.key()!r} "
-                  f"openbmp={has_obmp} router={router} "
+            topics_seen.add(msg.topic())
+            print(f"[probe] #{seen}: topic={msg.topic()} {len(value)}B "
+                  f"key={msg.key()!r} openbmp={has_obmp} router={router} "
                   f"bmp={_first_bmp_type(raw)}")
     finally:
         consumer.close()
+    if topics_seen:
+        print(f"[probe] messages arrived on {len(topics_seen)} topic(s); the "
+              f"archiver files each router separately by topic/router id.")
 
     if seen == 0:
         print("[probe] FAIL: connected but received 0 messages within the "

@@ -23,9 +23,12 @@ tail.  So an empty ``group_id`` (the default) means "ephemeral unique group,
 don't commit offsets" -- every start joins alone and tails from ``offset_reset``.
 Pass an explicit ``group_id`` only when you deliberately want resumable offsets.
 
-Per-node routing (req 11) -- one topic multiplexes every router, so we split by,
-in priority order: explicit topic->node map, else the router id parsed from the
-OpenBMP header (``node_from: openbmp``), else the Kafka message key, else fixed.
+Per-node routing (req 11) -- the live feed uses a topic *per collector+peer*,
+named ``routeviews.<collector>.<peer-asn>.bmp_raw``, so the natural node is the
+collector, taken straight from the topic name (``node_from: topic``, the
+default).  Other modes: ``topic_map`` (explicit topic->node), ``openbmp`` (router
+id from the header -- note the live feed carries an opaque router *hash*, not a
+routable IP), ``key`` (Kafka key), ``fixed``.
 
 Framing (req 3/5) -- ``raw_bmp`` stores the value as-is; ``openbmp`` strips the
 OpenBMP wrapper first; ``auto`` strips only when the ``OBMP`` magic is present.
@@ -35,6 +38,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -44,6 +48,10 @@ from .. import openbmp
 from ..rotator import WriterRegistry
 
 log = logging.getLogger("bmp_archiver.routeviews")
+
+# Live RouteViews topics are named routeviews.<collector>.<peer-asn>.bmp_raw;
+# the collector is the node we split on (req 11). Capture group named "node".
+DEFAULT_TOPIC_NODE_REGEX = r"^routeviews\.(?P<node>.+)\.[^.]+\.bmp_raw$"
 
 
 class RouteViewsSource(Source):
@@ -56,8 +64,9 @@ class RouteViewsSource(Source):
         topics: list[str],
         group_id: str = "",             # "" -> ephemeral unique group (no commit)
         framing: str = "auto",          # auto | raw_bmp | openbmp
-        node_from: str = "key",         # key | topic_map | openbmp | fixed
+        node_from: str = "topic",       # topic | key | topic_map | openbmp | fixed
         topic_node_map: dict | None = None,
+        topic_node_regex: str = DEFAULT_TOPIC_NODE_REGEX,
         fixed_node: str = "unknown",
         offset_reset: str = "latest",
         poll_timeout: float = 1.0,
@@ -73,6 +82,7 @@ class RouteViewsSource(Source):
         self.framing = framing
         self.node_from = node_from
         self.topic_node_map = topic_node_map or {}
+        self.topic_node_regex = re.compile(topic_node_regex) if topic_node_regex else None
         self.fixed_node = fixed_node
         self.offset_reset = offset_reset
         self.poll_timeout = poll_timeout
@@ -95,7 +105,19 @@ class RouteViewsSource(Source):
         return (openbmp.raw_bmp_router_id(value)
                 or openbmp.best_effort_router_name(value))
 
+    def _node_from_topic(self, topic: str):
+        # routeviews.<collector>.<peer-asn>.bmp_raw -> <collector>
+        if self.topic_node_regex and topic:
+            m = self.topic_node_regex.search(topic)
+            if m:
+                gd = m.groupdict()
+                return gd.get("node") or (m.group(1) if m.groups() else None)
+        return None
+
     def _node_for(self, msg, value: bytes) -> str:
+        if self.node_from == "topic":
+            # per-collector split from the live RouteViews topic name
+            return self._node_from_topic(msg.topic()) or self.fixed_node
         if self.node_from == "topic_map":
             return self.topic_node_map.get(msg.topic(), self.fixed_node)
         if self.node_from == "fixed":
